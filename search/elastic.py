@@ -83,7 +83,16 @@ def _sort_fields(sort):
     return result
 
 
-def _translate_hits(response):
+def _authorized_key_count(value):
+    """Count authorized course/program keys from a scalar or collection filter value."""
+    if isinstance(value, (list, tuple, set)):
+        return len(value)
+    if value is None:
+        return 0
+    return 1
+
+
+def _translate_hits(response, total_keys=None):
     hits = response['hits']
     results = []
     for hit in hits['hits']:
@@ -96,13 +105,16 @@ def _translate_hits(response):
                   'results': results, 'facets': {}}
     for name, agg in response.get('aggregations', {}).items():
         if name == 'total_records':
-            translated['doc_count'] = agg['authorized']['doc_count']
+            if total_keys is None:
+                translated['doc_count'] = agg['authorized']['doc_count']
         else:
             values = agg['values']
             terms = {b.get('key_as_string', b['key']): b['doc_count'] for b in values['buckets']}
             translated['facets'][name] = {'terms': terms, 'total': sum(terms.values()),
                 'other': values.get('sum_other_doc_count', 0),
                 'missing': agg['missing_values']['doc_count']}
+    if total_keys is not None:
+        translated['doc_count'] = total_keys
     return translated
 
 
@@ -174,17 +186,34 @@ class ElasticSearchEngine(UpstreamElasticSearchEngine):
             targeting_gate, additional_filters=additional_filters)
         body = {'query': query, 'track_total_hits': True, 'size': size, 'from': from_}
         aggs = _aggregations(facet_terms or aggregation_terms)
+        total_keys = None
         if ga_total:
-            # Count within the same organization/permission/targeting boundary.
-            scope = fields  # All exact field restrictions remain part of the authorization boundary.
-            aggs['total_records'] = {'global': {}, 'aggs': {'authorized': {
-                'filter': build_elasticsearch_query_dict(field_dictionary=scope, targeting_gate=targeting_gate)}}}
+            if 'course' in fields:
+                total_keys = _authorized_key_count(fields['course'])
+            if 'uuid' in fields:
+                total_keys = _authorized_key_count(fields['uuid'])
+            if total_keys is None:
+                # High-privilege roles count authorized records within org/doc_type without user facets.
+                ga_scope = {}
+                if doc_type:
+                    ga_scope[TYPE] = doc_type
+                if 'org' in fields:
+                    ga_scope['org'] = fields['org']
+                authorized_filter = (
+                    build_elasticsearch_query_dict(field_dictionary=ga_scope)
+                    if ga_scope else {'match_all': {}}
+                )
+                aggs['total_records'] = {'global': {}, 'aggs': {'authorized': {
+                    'filter': authorized_filter}}}
         if aggs:
             body['aggs'] = aggs
         if sort:
             body['sort'] = _sort_fields(sort)
         try:
-            return _translate_hits(self._es.search(index=self._prefixed_index_name, body=body))
+            return _translate_hits(
+                self._es.search(index=self._prefixed_index_name, body=body),
+                total_keys=total_keys,
+            )
         except exceptions.RequestError as error:
             if error.error in {'parsing_exception', 'query_shard_exception'}:
                 raise QueryParseError('Malformed search query') from error

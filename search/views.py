@@ -1,15 +1,22 @@
 """ handle requests for courseware search http requests """
 # This contains just the url entry points to use if desired, which currently has only one
 
+import json
 import logging
 
 from django.conf import settings
-from django.http import JsonResponse
+from django.core.serializers.json import DjangoJSONEncoder
+from django.http import HttpResponse, JsonResponse
 from django.utils.translation import gettext as _
 from django.views.decorators.http import require_POST
 
 from eventtracking import tracker as track
-from .api import perform_search, course_discovery_search, course_discovery_filter_fields
+from .api import (
+    QueryParseError,
+    course_discovery_filter_fields,
+    course_discovery_search,
+    perform_search,
+)
 from .initializer import SearchInitializer
 from .utils import normalize_bool
 
@@ -105,6 +112,9 @@ def do_search(request, course_id=None):
             course_id=course_id
         )
 
+        results["page_index"] = page
+        results["total_pages"] = _total_pages(results["total"], size)
+
         status_code = 200
 
         # Analytics - log search results before sending to browser
@@ -124,6 +134,11 @@ def do_search(request, course_id=None):
         }
         log.debug(str(invalid_err))
 
+    except QueryParseError:
+        results = {
+            "error": _('Your query seems malformed. Check for unmatched quotes.')
+        }
+
     except Exception as err:  # pylint: disable=broad-exception-caught
         results = {
             "error": _('An error occurred when searching for "{search_string}"').format(search_string=search_term)
@@ -140,8 +155,126 @@ def do_search(request, course_id=None):
 
 @require_POST
 def course_discovery(request):
-    """ Legacy single-value search endpoint """
-    return _course_discovery(request, is_multivalue=False)
+    """
+    Search for courses
+
+    Args:
+        request (required) - django request object
+
+    Returns:
+        http json response with the following fields
+            "took" - how many seconds the operation took
+            "total" - how many results were found
+            "max_score" - maximum score from these results
+            "results" - json array of result documents
+            "page_index" - current zero-indexed page
+            "total_pages" - total number of pages
+
+            or
+
+            "error" - displayable information about an error that occurred on the server
+            "illegal_search_string" - validation failure message for unsafe query text
+
+    POST Params:
+        "search_string" (optional) - text with which to search for courses
+        "page_size" (optional) - how many results to return per page (defaults to 20, with maximum cutoff at 100)
+        "page_index" (optional) - for which page (zero-indexed) to include results (defaults to 0)
+        "sort_type" (optional) - sort mode forwarded to course_discovery_search
+    """
+    results = {
+        "error": _("Nothing to search")
+    }
+    status_code = 500
+
+    search_term = request.POST.get("search_string", None)
+
+    try:
+        size, from_, page = _process_pagination_values(request)
+        field_dictionary = _course_process_field_values(request)
+
+        # Analytics - log search request
+        track.emit(
+            'edx.course_discovery.search.initiated',
+            {
+                "search_term": search_term,
+                "page_size": size,
+                "page_number": page,
+            }
+        )
+
+        if search_term and is_vulnerable_text is not None and is_vulnerable_text(search_term):
+            raise SyntaxError(
+                r'{field} {field_name}: {message}'.format(
+                    field=_('Field'), field_name=_('Search'),
+                    message=_('This value is invalid.')
+                )
+            )
+
+        search_terms = set(search_term.split(' ')) if search_term else None
+
+        results = course_discovery_search(
+            search_terms=search_terms,
+            size=size,
+            from_=from_,
+            field_dictionary=field_dictionary,
+            user=request.user,
+            allow_enrollment_end_filter=True,
+            sort_type=request.POST.get('sort_type'),
+        )
+
+        for course in results['results']:
+            start = _parse_start_date(course.get('data', {}).get('start'))
+            course['data']['non_started'] = not has_started(start)
+
+        results["page_index"] = page
+        results["total_pages"] = _total_pages(results["total"], size)
+
+        # Analytics - log search results before sending to browser
+        track.emit(
+            'edx.course_discovery.search.results_displayed',
+            {
+                "search_term": search_term,
+                "page_size": size,
+                "page_number": page,
+                "results_count": results["total"],
+            }
+        )
+
+        status_code = 200
+
+    except SyntaxError as syntax_err:
+        results = {
+            "illegal_search_string": str(syntax_err)
+        }
+
+    except ValueError as invalid_err:
+        results = {
+            "error": str(invalid_err)
+        }
+        log.debug(str(invalid_err))
+
+    except QueryParseError:
+        results = {
+            "error": _('Your query seems malformed. Check for unmatched quotes.')
+        }
+
+    except Exception as err:  # pylint: disable=broad-exception-caught
+        results = {
+            "error": _('An error occurred when searching for "{search_string}"').format(search_string=search_term)
+        }
+        log.exception(
+            'Search view exception when searching for %s for user %s: %r',
+            search_term,
+            request.user.id,
+            err
+        )
+
+    if catalog_search_log is not None:
+        catalog_search_log(request, "courses", results)
+
+    return HttpResponse(
+        json.dumps(results, cls=DjangoJSONEncoder), content_type='application/json', status=status_code
+    )
 
 
 @require_POST
@@ -242,15 +375,12 @@ def _course_discovery(request, is_multivalue=False):
 
 # LT catalog HTTP contracts, source pinned in LT-PROVENANCE.md.
 
-import json
 import re
 from datetime import datetime
 import dateutil.parser
 from pytz import UTC
 from django.db.models import Avg, Count
-from django.core.serializers.json import DjangoJSONEncoder
-from django.http import HttpResponse
-from .api import (QueryParseError, programs_discovery_search, program_discovery_filter_fields, mixed_content_discovery_search)
+from .api import programs_discovery_search, program_discovery_filter_fields, mixed_content_discovery_search
 
 try:
     from lms.djangoapps.metrics.metrics import catalog_search_log

@@ -142,15 +142,132 @@ class DiscoveryViewsTests(TestCase):
         self.assertTrue(mock_log.exception.called)
 
     def test_course_discovery_forwards_search_terms_and_user(self):
-        request = self.factory.post('/course_discovery/', {'search_string': 'python'})
+        request = self.factory.post('/course_discovery/', {'search_string': 'python course'})
         request.user = AnonymousUser()
         with patch('search.views.course_discovery_search', return_value={'total': 0, 'results': []}) as mock_search:
             response = views.course_discovery(request)
 
         self.assertEqual(response.status_code, 200)
         call_kwargs = mock_search.call_args.kwargs
-        self.assertEqual(call_kwargs['search_terms'], ['python'])
+        self.assertEqual(call_kwargs['search_terms'], {'python', 'course'})
         self.assertIs(call_kwargs['user'], request.user)
+        self.assertTrue(call_kwargs['allow_enrollment_end_filter'])
+        self.assertIsNone(call_kwargs['sort_type'])
+
+    def test_course_discovery_filters_pagination_non_started_and_logging(self):
+        request = self.factory.post(
+            '/course_discovery/',
+            {
+                'search_string': 'python data',
+                'page_size': '2',
+                'page_index': '1',
+                'sort_type': 'start_date',
+                'languages[]': ['en', 'fr'],
+                'org[]': ['OrgA'],
+                'vendor': 'Acme|Beta',
+                'course_category': 'AI,Data',
+            },
+        )
+        request.user = AnonymousUser()
+        raw_results = {
+            'took': 3,
+            'total': 3,
+            'max_score': 1.0,
+            'results': [
+                {'data': {'id': 'c-past', 'start': '2020-01-01T00:00:00Z'}},
+                {'data': {'id': 'c-future', 'start': '2099-01-01T00:00:00Z'}},
+                {'data': {'id': 'c-null', 'start': 'is_null'}},
+            ],
+        }
+        allowed_fields = ['languages', 'org', 'vendor', 'course_category']
+        with patch('search.views.course_discovery_filter_fields', return_value=allowed_fields), \
+                patch('search.views.is_vulnerable_text', return_value=False), \
+                patch('search.views.catalog_search_log') as mock_catalog_log, \
+                patch('search.views.course_discovery_search', return_value=raw_results) as mock_search:
+            response = views.course_discovery(request)
+
+        self.assertEqual(response.status_code, 200)
+        call_kwargs = mock_search.call_args.kwargs
+        self.assertEqual(call_kwargs['search_terms'], {'python', 'data'})
+        self.assertEqual(call_kwargs['size'], 2)
+        self.assertEqual(call_kwargs['from_'], 2)
+        self.assertTrue(call_kwargs['allow_enrollment_end_filter'])
+        self.assertEqual(call_kwargs['sort_type'], 'start_date')
+        self.assertEqual(
+            call_kwargs['field_dictionary'],
+            {
+                'languages': ['en', 'fr'],
+                'org': 'OrgA',
+                'vendor': ['Acme', 'Beta'],
+                'course_category': ['AI', 'Data'],
+            },
+        )
+
+        payload = json.loads(response.content)
+        self.assertEqual(payload['page_index'], 1)
+        self.assertEqual(payload['total_pages'], 2)
+        self.assertFalse(payload['results'][0]['data']['non_started'])
+        self.assertTrue(payload['results'][1]['data']['non_started'])
+        self.assertTrue(payload['results'][2]['data']['non_started'])
+        mock_catalog_log.assert_called_once()
+        self.assertEqual(mock_catalog_log.call_args.args[1], 'courses')
+
+    def test_course_discovery_rejects_vulnerable_text_and_query_parse_error(self):
+        request = self.factory.post('/course_discovery/', {'search_string': '<script>'})
+        request.user = AnonymousUser()
+        with patch('search.views.is_vulnerable_text', return_value=True), \
+                patch('search.views.course_discovery_search') as mock_search:
+            response = views.course_discovery(request)
+
+        self.assertEqual(response.status_code, 500)
+        payload = json.loads(response.content)
+        self.assertIn('illegal_search_string', payload)
+        mock_search.assert_not_called()
+
+        request = self.factory.post('/course_discovery/', {'search_string': '"unmatched'})
+        request.user = AnonymousUser()
+        with patch('search.views.is_vulnerable_text', return_value=False), \
+                patch('search.views.course_discovery_search', side_effect=QueryParseError('bad query')):
+            response = views.course_discovery(request)
+
+        self.assertEqual(response.status_code, 500)
+        payload = json.loads(response.content)
+        self.assertEqual(payload, {'error': 'Your query seems malformed. Check for unmatched quotes.'})
+
+    def test_course_list_search_preserves_upstream_multivalue_behavior(self):
+        request = self.factory.post('/unstable/v0/course_list_search/', {'search_string': 'python course'})
+        request.user = AnonymousUser()
+        with patch('search.views.course_discovery_search', return_value={'total': 0, 'results': []}) as mock_search:
+            response = views.course_list_search(request)
+
+        self.assertEqual(response.status_code, 200)
+        call_kwargs = mock_search.call_args.kwargs
+        self.assertEqual(call_kwargs['search_terms'], ['python course'])
+        self.assertTrue(call_kwargs['is_multivalue'])
+
+    def test_do_search_adds_pagination_fields_and_handles_query_parse_error(self):
+        request = self.factory.post('/', {'search_string': 'python', 'page_size': '5', 'page_index': '2'})
+        request.user = AnonymousUser()
+        with patch('search.views.SearchInitializer.set_search_enviroment'), \
+                patch('search.views.perform_search', return_value={'total': 12, 'results': []}):
+            response = views.do_search(request)
+
+        self.assertEqual(response.status_code, 200)
+        payload = json.loads(response.content)
+        self.assertEqual(payload['page_index'], 2)
+        self.assertEqual(payload['total_pages'], 3)
+
+        bad_request = self.factory.post('/', {'search_string': '"unmatched'})
+        bad_request.user = AnonymousUser()
+        with patch('search.views.SearchInitializer.set_search_enviroment'), \
+                patch('search.views.perform_search', side_effect=QueryParseError('bad query')):
+            bad_response = views.do_search(bad_request)
+
+        self.assertEqual(bad_response.status_code, 500)
+        self.assertEqual(
+            json.loads(bad_response.content),
+            {'error': 'Your query seems malformed. Check for unmatched quotes.'},
+        )
 
 
 class MixedDiscoveryAndArchivedFilterTests(SimpleTestCase):
@@ -225,3 +342,100 @@ class MixedDiscoveryAndArchivedFilterTests(SimpleTestCase):
         additional = engine.search.call_args.kwargs['additional_filters']
         self.assertEqual(len(additional), 1)
         self.assertIn('bool', additional[0])
+
+
+class GaTotalDocCountTests(SimpleTestCase):
+    """Tests for LT ga_total doc_count scoping in ElasticSearchEngine.search."""
+
+    def _make_engine(self, search_response):
+        engine = ElasticSearchEngine.__new__(ElasticSearchEngine)
+        engine._index_name = 'courseware_index'
+        engine._es = Mock()
+        engine._es.search.return_value = search_response
+        return engine
+
+    def test_ga_total_high_privilege_keeps_org_and_doc_type_without_user_facets(self):
+        engine = self._make_engine({
+            'took': 2,
+            'hits': {'max_score': None, 'total': {'value': 3}, 'hits': []},
+            'aggregations': {
+                'total_records': {'doc_count': 100, 'authorized': {'doc_count': 42}},
+            },
+        })
+
+        result = engine.search(
+            field_dictionary={
+                'org': 'OrgA',
+                'languages': 'en',
+                'vendor': 'Acme',
+                'course_category': 'AI',
+                'enrollment_start': {'gte': '2026-01-01'},
+            },
+            doc_type='course_info',
+            targeting_gate={'flag_field': 'is_private', 'key_field': 'course', 'allowed': ['c1']},
+            ga_total=True,
+        )
+
+        self.assertEqual(result['total'], 3)
+        self.assertEqual(result['doc_count'], 42)
+        body = engine._es.search.call_args.kwargs['body']
+        auth_filter = body['aggs']['total_records']['aggs']['authorized']['filter']['bool']['filter']
+        self.assertIn({'term': {TYPE: 'course_info'}}, auth_filter)
+        self.assertIn({'term': {'org': 'OrgA'}}, auth_filter)
+        serialized = json.dumps(auth_filter)
+        for excluded_field in ('languages', 'vendor', 'course_category', 'enrollment_start', 'is_private'):
+            self.assertNotIn(excluded_field, serialized)
+
+    def test_ga_total_high_privilege_without_org_uses_doc_type_or_match_all(self):
+        engine = self._make_engine({
+            'took': 1,
+            'hits': {'max_score': None, 'total': {'value': 1}, 'hits': []},
+            'aggregations': {
+                'total_records': {'doc_count': 5, 'authorized': {'doc_count': 5}},
+            },
+        })
+
+        engine.search(field_dictionary={'languages': 'en'}, doc_type='course_info', ga_total=True)
+        body = engine._es.search.call_args.kwargs['body']
+        auth_filter = body['aggs']['total_records']['aggs']['authorized']['filter']
+        self.assertEqual(auth_filter['bool']['filter'], [{'term': {TYPE: 'course_info'}}])
+
+        engine.search(field_dictionary={'languages': 'en'}, ga_total=True)
+        body_no_type = engine._es.search.call_args.kwargs['body']
+        self.assertEqual(
+            body_no_type['aggs']['total_records']['aggs']['authorized']['filter'],
+            {'match_all': {}},
+        )
+
+    def test_ga_total_low_privilege_returns_authorized_course_or_uuid_count(self):
+        engine = self._make_engine({
+            'took': 1,
+            'hits': {'max_score': None, 'total': {'value': 1}, 'hits': []},
+        })
+
+        res_list = engine.search(
+            field_dictionary={'org': 'OrgA', 'course': ['c1', 'c2'], 'languages': 'en'},
+            doc_type='course_info',
+            ga_total=True,
+        )
+        self.assertEqual(res_list['doc_count'], 2)
+        self.assertNotIn('aggs', engine._es.search.call_args.kwargs['body'])
+
+        res_scalar = engine.search(
+            field_dictionary={'course': 'c1', 'languages': 'en'},
+            doc_type='course_info',
+            ga_total=True,
+        )
+        self.assertEqual(res_scalar['doc_count'], 1)
+
+        res_empty = engine.search(field_dictionary={'course': []}, ga_total=True)
+        self.assertEqual(res_empty['doc_count'], 0)
+
+        res_uuid = engine.search(
+            field_dictionary={'uuid': ['p1', 'p2', 'p3'], 'languages': 'fr'},
+            ga_total=True,
+        )
+        self.assertEqual(res_uuid['doc_count'], 3)
+
+        res_uuid_scalar = engine.search(field_dictionary={'uuid': 'p1'}, ga_total=True)
+        self.assertEqual(res_uuid_scalar['doc_count'], 1)

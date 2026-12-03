@@ -199,10 +199,11 @@ def _course_discovery(request, is_multivalue=False):
         )
 
         results = course_discovery_search(
-            search_term=search_term,
+            search_terms=[search_term] if search_term else None,
             size=size,
             from_=from_,
             field_dictionary=field_dictionary,
+            user=request.user,
             enable_course_sorting_by_start_date=enable_course_sorting_by_start_date,
             is_multivalue=is_multivalue,
         )
@@ -244,15 +245,52 @@ def _course_discovery(request, is_multivalue=False):
 import json
 import re
 from datetime import datetime
+import dateutil.parser
 from pytz import UTC
 from django.db.models import Avg, Count
 from django.core.serializers.json import DjangoJSONEncoder
 from django.http import HttpResponse
 from .api import (QueryParseError, programs_discovery_search, program_discovery_filter_fields, mixed_content_discovery_search)
-from lms.djangoapps.metrics.metrics import catalog_search_log
-from lms.djangoapps.program_enrollments.models import ProgramRating
-from openedx.core.djangoapps.content.course_overviews.models import CourseRating
-from util.string_utils import is_vulnerable_text
+
+try:
+    from lms.djangoapps.metrics.metrics import catalog_search_log
+except (ImportError, AttributeError, RuntimeError):
+    catalog_search_log = None
+
+try:
+    from lms.djangoapps.program_enrollments.models import ProgramRating
+except (ImportError, AttributeError, RuntimeError):
+    ProgramRating = None
+
+try:
+    from openedx.core.djangoapps.content.course_overviews.models import CourseRating
+except (ImportError, AttributeError, RuntimeError):
+    CourseRating = None
+
+try:
+    from util.string_utils import is_vulnerable_text
+except (ImportError, AttributeError, RuntimeError):
+    is_vulnerable_text = None
+
+
+def _total_pages(count, page_size):
+    """Pages needed to show ``count`` items when each page holds up to ``page_size`` items."""
+    if not page_size:
+        return 0
+    return (count + page_size - 1) // page_size
+
+
+def _parse_start_date(raw):
+    """Parse a course or program ``start`` timestamp into a UTC-aware datetime or None."""
+    if not raw or raw == 'is_null':
+        return None
+    if isinstance(raw, datetime):
+        dt = raw
+    else:
+        dt = dateutil.parser.parse(str(raw))
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 def _process_lt_field_values(request, allowed_fields):
     """ Create separate dictionary of supported filter values provided """
@@ -339,7 +377,7 @@ def program_discovery(request):
         size, from_, page = _process_pagination_values(request)
         field_dictionary = _programs_process_field_values(request)
 
-        if search_term and is_vulnerable_text(search_term):
+        if search_term and is_vulnerable_text is not None and is_vulnerable_text(search_term):
             raise SyntaxError(
                 r'{field} {field_name}: {message}'.format(
                     field=_('Field'), field_name=_('Search'),
@@ -367,13 +405,13 @@ def program_discovery(request):
             sort_type=request.POST.get('sort_type')
         )
         for p in results['results']:
-            start = datetime.strptime(p['data']['start'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC)
+            start = _parse_start_date(p.get('data', {}).get('start'))
             p['data']['non_started'] = not has_started(start)
 
         log.info('%s programs found.', results['total'])
 
         results["page_index"] = page # starts from 0
-        results["total_pages"] = (results["total"] + size - 1) // size # represents how many pages for this result
+        results["total_pages"] = _total_pages(results["total"], size) # represents how many pages for this result
 
         # Analytics - log search results before sending to browser
         track.emit(
@@ -411,13 +449,14 @@ def program_discovery(request):
             'error_description': str(err)
         }
         log.exception(
-            'Search view exception when searching for %s for user %s: %r : %s',
+            'Search view exception when searching for %s for user %s: %r',
             search_term,
             request.user.id,
             err
         )
 
-    catalog_search_log(request, "programs", results)
+    if catalog_search_log is not None:
+        catalog_search_log(request, "programs", results)
 
     return HttpResponse(
         json.dumps(results, cls=DjangoJSONEncoder),
@@ -427,8 +466,7 @@ def program_discovery(request):
 
 
 def _add_addtional_course_data(hit, rating_by_course):
-    start = hit['data']['start'].replace('+00:00', 'Z')
-    start = datetime.strptime(start, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC)
+    start = _parse_start_date(hit.get('data', {}).get('start'))
     hit['data']['non_started'] = not has_started(start)
     stats = rating_by_course.get(
         str(hit['data']['id']), {'rating_count': 0, 'avg_rating': 0}
@@ -438,7 +476,7 @@ def _add_addtional_course_data(hit, rating_by_course):
 
 
 def _add_addtional_program_data(hit, rating_by_program):
-    start = datetime.strptime(hit['data']['start'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC)
+    start = _parse_start_date(hit.get('data', {}).get('start'))
     hit['data']['non_started'] = not has_started(start)
     program_uuid = hit['data']['uuid']
     stats = rating_by_program.get(
@@ -489,6 +527,9 @@ def _content_type_for_mixed_hit(hit):
     index_name = hit.get('_index') or ''
     if not isinstance(index_name, str):
         index_name = str(index_name)
+    prefix = getattr(settings, 'ELASTIC_SEARCH_INDEX_PREFIX', '') or ''
+    if prefix and index_name.startswith(prefix):
+        index_name = index_name[len(prefix):]
     course_idx, program_idx = _mixed_discovery_index_names()
     if index_name.startswith(course_idx):
         return 'course'
@@ -523,7 +564,7 @@ def mixed_content_discovery(request):
             'edx.course_discovery.search.initiated',
             {'search_term': search_term, 'page_size': size, 'page_number': page}
         )
-        if search_term and is_vulnerable_text(search_term):
+        if search_term and is_vulnerable_text is not None and is_vulnerable_text(search_term):
             raise SyntaxError(
                 r'{field} {field_name}: {message}'.format(
                     field=_('Field'), field_name=_('Search'),
@@ -574,7 +615,7 @@ def mixed_content_discovery(request):
             merged_results.append(hit)
 
         rating_by_course = {}
-        if course_ids:
+        if course_ids and CourseRating is not None:
             rating_rows = CourseRating.objects.filter(
                 course_id__in=course_ids
             ).values('course_id').annotate(rating_count=Count('pk'), avg_rating=Avg('rating'))
@@ -585,7 +626,7 @@ def mixed_content_discovery(request):
                 } for row in rating_rows
             }
         rating_by_program = {}
-        if program_uuids:
+        if program_uuids and ProgramRating is not None:
             rating_rows = ProgramRating.objects.filter(
                 program_uuid__in=program_uuids
             ).values('program_uuid').annotate(rating_count=Count('pk'), avg_rating=Avg('rating'))
@@ -646,7 +687,8 @@ def mixed_content_discovery(request):
 
     if isinstance(results, dict):
         results.setdefault('total', 0)
-    catalog_search_log(request, 'mixed_content', results)
+    if catalog_search_log is not None:
+        catalog_search_log(request, 'mixed_content', results)
 
     return HttpResponse(
         json.dumps(results, cls=DjangoJSONEncoder), content_type='application/json', status=status_code

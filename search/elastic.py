@@ -17,7 +17,8 @@ TYPE = 'lt_document_type'
 
 def build_elasticsearch_query_dict(query_strings=None, field_dictionary=None,
                                    filter_dictionary=None, exclude_dictionary=None,
-                                   exclude_ids=None, use_field_match=False, targeting_gate=None):
+                                   exclude_ids=None, use_field_match=False, targeting_gate=None,
+                                   additional_filters=None):
     """Preserve LT AND-within-field matching and conjunctive permission filters."""
     terms = [query_strings] if isinstance(query_strings, str) else list(query_strings or [])
     filters = [_get_filter_field(k, v) for k, v in (field_dictionary or {}).items()]
@@ -28,6 +29,8 @@ def build_elasticsearch_query_dict(query_strings=None, field_dictionary=None,
         if spec.get('missing_included', True):
             choices.append({'bool': {'must_not': [{'exists': {'field': field}}]}})
         filters.append({'bool': {'should': choices, 'minimum_should_match': 1}})
+    if additional_filters:
+        filters.extend(additional_filters)
     excluded = [_get_filter_field(k, v) for k, v in (exclude_dictionary or {}).items()]
     if exclude_ids:
         excluded.append({'terms': {'id': list(exclude_ids)}})
@@ -75,7 +78,7 @@ def _sort_fields(sort):
                             'boolean' if field == 'new_course_flag' else 'keyword')
             options.setdefault('unmapped_type', default_type)
             if options['unmapped_type'] == 'string':
-                options['unmapped_type'] = 'keyword'
+                options['unmapped_type'] = default_type
             result.append({field: options})
     return result
 
@@ -157,9 +160,9 @@ class ElasticSearchEngine(UpstreamElasticSearchEngine):
 
     def search(self, query_strings=None, field_dictionary=None, filter_dictionary=None,
                exclude_dictionary=None, facet_terms=None, exclude_ids=None,
-               targeting_gate=None, doc_type=None, size=10, from_=0, sort=None,
-               ga_total=False, query_string=None, aggregation_terms=None,
-               use_field_match=False, **kwargs):
+               targeting_gate=None, additional_filters=None, doc_type=None, size=10,
+               from_=0, sort=None, ga_total=False, query_string=None,
+               aggregation_terms=None, use_field_match=False, **kwargs):
         if kwargs:
             raise TypeError('Unsupported LT search options: ' + ', '.join(sorted(kwargs)))
         fields = dict(field_dictionary or {})
@@ -167,7 +170,8 @@ class ElasticSearchEngine(UpstreamElasticSearchEngine):
             fields[TYPE] = doc_type
         query = build_elasticsearch_query_dict(
             query_strings if query_strings is not None else query_string,
-            fields, filter_dictionary, exclude_dictionary, exclude_ids, use_field_match, targeting_gate)
+            fields, filter_dictionary, exclude_dictionary, exclude_ids, use_field_match,
+            targeting_gate, additional_filters=additional_filters)
         body = {'query': query, 'track_total_hits': True, 'size': size, 'from': from_}
         aggs = _aggregations(facet_terms or aggregation_terms)
         if ga_total:
@@ -200,5 +204,13 @@ def search_mixed_discovery(engine, scoped_queries, sort, size, from_, facet_term
         body['sort'] = _sort_fields(sort)
     if facet_terms:
         body['aggs'] = _aggregations(facet_terms)
-    return _translate_hits(engine._es.search(
-        index=','.join(prefix + index for index, _ in scoped_queries), body=body))
+    try:
+        return _translate_hits(engine._es.search(
+            index=','.join(prefix + index for index, _ in scoped_queries),
+            body=body,
+            ignore_unavailable=True,
+        ))
+    except exceptions.RequestError as error:
+        if error.error in {'parsing_exception', 'query_shard_exception'}:
+            raise QueryParseError('Malformed search query') from error
+        raise

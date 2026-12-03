@@ -194,6 +194,42 @@ def _format_filter(filter, missing_included=True):
     return {'value': filter, 'missing_included': missing_included}
 
 
+# Matches PartialProgram.DEF_FIELD_NULL_VALUE in the platform index payload.
+PROGRAM_FIELD_NULL_VALUE = 'is_null'
+
+
+def program_not_archived_filter(now=None):
+    """
+    ES 7/8 filter keeping programs that are not canonically archived.
+
+    Canonical program archived = released_date is set (not missing / is_null / empty)
+    AND end is set and end < now. Inverse keep condition used at query time so
+    drafts with a past end stay visible and status flips without reindex.
+    """
+    if now is None:
+        now = datetime.utcnow()
+    now_iso = now.isoformat() if hasattr(now, 'isoformat') else now
+    return {
+        'bool': {
+            'should': [
+                {'bool': {'must_not': [{'exists': {'field': 'released_date'}}]}},
+                {'term': {'released_date': PROGRAM_FIELD_NULL_VALUE}},
+                {'term': {'released_date': ''}},
+                {'bool': {'must_not': [{'exists': {'field': 'end'}}]}},
+                {'range': {'end': {'gte': now_iso}}},
+            ],
+            'minimum_should_match': 1,
+        }
+    }
+
+
+def _additional_filters_for_program_exclude(exclude, now=None):
+    """Build additional_filters list for program exclude=archived."""
+    if exclude == 'archived':
+        return [program_not_archived_filter(now=now)]
+    return []
+
+
 def process_range_data(results):
     """Mainly used for processing range datetime data, including `start` property and combined `status` property(`start` and `end`).
     """
@@ -452,7 +488,7 @@ def mixed_content_discovery_search(
 
     Raw ES facet counts are returned; ``process_range_data`` is not applied.
     """
-    from .elastic import ElasticSearchEngine, search_mixed_discovery, build_elasticsearch_query_dict
+    from .elastic import TYPE, ElasticSearchEngine, search_mixed_discovery, build_elasticsearch_query_dict
 
     course_idx = getattr(settings, "COURSEWARE_INDEX_NAME", "courseware_index")
     program_idx = getattr(settings, 'PROGRAM_INDEX_NAME', 'program_index')
@@ -468,7 +504,7 @@ def mixed_content_discovery_search(
 
     use_search_fields = ["org"]
     (search_fields, _, exclude_dictionary) = CourseSearchFilterGenerator.generate_field_filters(**course_kwargs)
-    use_field_dictionary = {}
+    use_field_dictionary = {TYPE: 'course_info'}
     use_field_dictionary.update({field: search_fields[field] for field in search_fields if field in use_search_fields})
     if course_field_dictionary:
         use_field_dictionary.update(course_field_dictionary)
@@ -536,18 +572,14 @@ def mixed_content_discovery_search(
         )
 
     exclude = use_field_dictionary.pop('exclude', None)
-    if 'archived' == exclude:
-        filter_dictionary.update(
-            {
-                'end': _format_filter(DateRange(datetime.utcnow(), None))
-            }
-        )
+    program_additional_filters = _additional_filters_for_program_exclude(exclude)
 
     q_program = build_elasticsearch_query_dict(
         search_terms_program,
         use_field_dictionary,
         filter_dictionary,
         exclude_dictionary,
+        additional_filters=program_additional_filters,
         targeting_gate=ProgramSearchFilterGenerator.generate_targeting_gate(**program_kwargs),
     )
 
@@ -608,12 +640,7 @@ def programs_discovery_search(search_terms=None, size=20, from_=0, field_diction
         )
 
     exclude = use_field_dictionary.pop('exclude', None)
-    if 'archived' == exclude:
-        filter_dictionary.update(
-            {
-                'end': _format_filter(DateRange(datetime.utcnow(), None))
-            }
-        )
+    program_additional_filters = _additional_filters_for_program_exclude(exclude)
 
     if only_released_courses:
         filter_dictionary["course_status"] = _format_filter("released")
@@ -629,6 +656,7 @@ def programs_discovery_search(search_terms=None, size=20, from_=0, field_diction
         facet_terms=program_discovery_facets(),
         sort=sort_args,
         ga_total=kwargs.pop('ga_total', False),
+        additional_filters=program_additional_filters,
         targeting_gate=ProgramSearchFilterGenerator.generate_targeting_gate(**kwargs),
     )
 

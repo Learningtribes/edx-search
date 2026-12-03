@@ -63,9 +63,14 @@ def _filter_intersection(documents_to_search, dictionary_object, include_blanks=
         """
         Does the document's field match the desired value, or is the field not present if include_blanks is True
         """
+        allow_missing = include_blanks
+        if isinstance(field_value, dict) and 'value' in field_value:
+            allow_missing = field_value.get('missing_included', include_blanks)
+            field_value = field_value['value']
+
         compare_value = _find_field(doc, field_name)
         if compare_value is None:
-            return include_blanks
+            return allow_missing
 
         # if we have a string that we are trying to process as a date object
         if isinstance(field_value, (DateRange, datetime)):
@@ -125,6 +130,9 @@ def _process_query_string(documents_to_search, query_string):
                 if search_string.lower() in _encode_string(dictionary_object[name].lower()):
                     return True
         return False
+
+    if isinstance(query_string, (list, tuple)):
+        query_string = " ".join(str(term) for term in query_string if term)
 
     search_strings = _encode_string(query_string).split(" ")
     documents_to_keep = []

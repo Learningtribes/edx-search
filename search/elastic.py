@@ -8,9 +8,10 @@ from datetime import datetime
 from django.conf import settings
 from elasticsearch import exceptions
 from elasticsearch.helpers import bulk, BulkIndexError
-from .api import QueryParseError
+from .search_engine_base import QueryParseError
 from .upstream_elastic import ElasticSearchEngine as UpstreamElasticSearchEngine
-from .upstream_elastic import RESERVED_CHARACTERS, _get_filter_field
+from .upstream_elastic import RESERVED_CHARACTERS  # pylint: disable=unused-import
+from .upstream_elastic import _get_filter_field
 
 TYPE = 'lt_document_type'
 
@@ -19,6 +20,7 @@ def build_elasticsearch_query_dict(query_strings=None, field_dictionary=None,
                                    filter_dictionary=None, exclude_dictionary=None,
                                    exclude_ids=None, use_field_match=False, targeting_gate=None):
     """Preserve LT AND-within-field matching and conjunctive permission filters."""
+    del use_field_match
     terms = [query_strings] if isinstance(query_strings, str) else list(query_strings or [])
     filters = [_get_filter_field(k, v) for k, v in (field_dictionary or {}).items()]
     for field, spec in (filter_dictionary or {}).items():
@@ -54,6 +56,7 @@ def build_elasticsearch_query_dict(query_strings=None, field_dictionary=None,
 
 
 def _aggregations(facets):
+    """Build Elasticsearch facet aggregation clauses."""
     return {name: {'filter': {'match_all': {}},
                    'aggs': {'values': {'terms': {'field': name, **options}},
                             'missing_values': {'missing': {'field': name}}}}
@@ -61,6 +64,7 @@ def _aggregations(facets):
 
 
 def _sort_fields(sort):
+    """Normalize sort specs and map ES 1.x unmapped types for ES 7/8."""
     result = []
     date_fields = {'start', 'end', 'start_date', 'enrollment_start', 'enrollment_end',
                    'created', 'modified', 'new_flag_expired_date'}
@@ -81,6 +85,7 @@ def _sort_fields(sort):
 
 
 def _translate_hits(response):
+    """Translate Elasticsearch search hits and aggregations into LT response shape."""
     hits = response['hits']
     results = []
     for hit in hits['hits']:
@@ -97,9 +102,12 @@ def _translate_hits(response):
         else:
             values = agg['values']
             terms = {b.get('key_as_string', b['key']): b['doc_count'] for b in values['buckets']}
-            translated['facets'][name] = {'terms': terms, 'total': sum(terms.values()),
+            translated['facets'][name] = {
+                'terms': terms,
+                'total': sum(terms.values()),
                 'other': values.get('sum_other_doc_count', 0),
-                'missing': agg['missing_values']['doc_count']}
+                'missing': agg['missing_values']['doc_count'],
+            }
     return translated
 
 
@@ -128,7 +136,7 @@ class ElasticSearchEngine(UpstreamElasticSearchEngine):
             self._clear_mapping()
         super()._check_mappings({key: value for key, value in body.items() if value is not None})
 
-    def index(self, doc_type, sources=None, **kwargs):
+    def index(self, doc_type, sources=None, **kwargs):  # pylint: disable=arguments-renamed
         if sources is None:
             sources, doc_type = doc_type, '_doc'
         actions = []
@@ -137,25 +145,35 @@ class ElasticSearchEngine(UpstreamElasticSearchEngine):
             if document.get('id') is None:
                 raise ValueError('An indexed LT document requires an id')
             self._check_mappings(document)
-            actions.append({'_index': self._prefixed_index_name,
-                '_id': str(doc_type) + ':' + str(document['id']), '_source': document})
+            actions.append({
+                '_index': self._prefixed_index_name,
+                '_id': str(doc_type) + ':' + str(document['id']),
+                '_source': document,
+            })
         return bulk(self._es, actions, **kwargs)
 
-    def remove(self, doc_type, doc_ids=None, **kwargs):
+    def remove(self, doc_type, doc_ids=None, **kwargs):  # pylint: disable=arguments-renamed
         if doc_ids is None:
             doc_ids, doc_type = doc_type, '_doc'
-        actions = [{'_op_type': 'delete', '_index': self._prefixed_index_name,
-            '_id': str(doc_type) + ':' + str(doc_id)} for doc_id in doc_ids]
+        actions = [
+            {
+                '_op_type': 'delete',
+                '_index': self._prefixed_index_name,
+                '_id': str(doc_type) + ':' + str(doc_id),
+            }
+            for doc_id in doc_ids
+        ]
         try:
             return bulk(self._es, actions, **kwargs)
         except BulkIndexError as error:
             if any(item['delete']['status'] != 404 for item in error.errors):
                 raise
+            return None
 
     def search_string(self, query_string, **kwargs):
         return self.search(query_strings=query_string, **kwargs)
 
-    def search(self, query_strings=None, field_dictionary=None, filter_dictionary=None,
+    def search(self, query_strings=None, field_dictionary=None, filter_dictionary=None,  # pylint: disable=arguments-renamed
                exclude_dictionary=None, facet_terms=None, exclude_ids=None,
                targeting_gate=None, doc_type=None, size=10, from_=0, sort=None,
                ga_total=False, query_string=None, aggregation_terms=None,
@@ -200,5 +218,5 @@ def search_mixed_discovery(engine, scoped_queries, sort, size, from_, facet_term
         body['sort'] = _sort_fields(sort)
     if facet_terms:
         body['aggs'] = _aggregations(facet_terms)
-    return _translate_hits(engine._es.search(
+    return _translate_hits(engine._es.search(  # pylint: disable=protected-access
         index=','.join(prefix + index for index, _ in scoped_queries), body=body))

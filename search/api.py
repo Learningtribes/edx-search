@@ -1,17 +1,19 @@
 """ search business logic implementations """
-import logging
+from collections import defaultdict
 from datetime import datetime
+import logging
+
 import dateutil.parser
 from django.conf import settings
-from collections import defaultdict
 
 from .filter_generator import SearchFilterGenerator as CourseSearchFilterGenerator
 from .program_filter_generator import SearchFilterGenerator as ProgramSearchFilterGenerator
-from .search_engine_base import SearchEngine
 from .result_processor import SearchResultProcessor
+from .search_engine_base import QueryParseError  # pylint: disable=unused-import
+from .search_engine_base import SearchEngine
 from .utils import DateRange
 
-log = logging.getLogger(__name__)  # pylint: disable=invalid-name
+log = logging.getLogger(__name__)
 
 # Default filters that we support, override using COURSE_DISCOVERY_FILTERS setting if desired
 DEFAULT_FILTER_FIELDS = ['org', 'modes', 'languages']
@@ -19,7 +21,7 @@ DEFAULT_FILTER_FIELDS = ['org', 'modes', 'languages']
 # Default filters that we support, override using PROGRAM_DISCOVERY_FILTERS setting if desired
 DEFAULT_PROGRAM_FILTER_FIELDS = ['languages']
 
-#from xmodule.course_module import CATALOG_VISIBILITY_CATALOG_AND_ABOUT
+# from xmodule.course_module import CATALOG_VISIBILITY_CATALOG_AND_ABOUT
 CATALOG_VISIBILITY_CATALOG_AND_ABOUT = "both"
 
 
@@ -30,7 +32,11 @@ def course_discovery_filter_fields():
 
 def course_discovery_facets():
     """ Discovery facets to include, by default we specify each filter field with unspecified size attribute """
-    return getattr(settings, "COURSE_DISCOVERY_FACETS", {field: {'size': 100} for field in course_discovery_filter_fields()})
+    return getattr(
+        settings,
+        "COURSE_DISCOVERY_FACETS",
+        {field: {'size': 100} for field in course_discovery_filter_fields()},
+    )
 
 
 def program_discovery_filter_fields():
@@ -124,18 +130,6 @@ def _normalize_index_scope(index_scope):
 
 class NoSearchEngineError(Exception):
     """ NoSearchEngineError exception to be thrown if no search engine is specified """
-    pass
-
-
-class QueryParseError(Exception):
-    """QueryParseError will be thrown if the query is malformed.
-
-    If a query has mismatched quotes (e.g. '"some phrase', return a
-    more specific exception so the view can provide a more helpful
-    error message to the user.
-
-    """
-    pass
 
 
 def perform_search(
@@ -188,10 +182,10 @@ def perform_search(
     return results
 
 
-def _format_filter(filter, missing_included=True):
+def _format_filter(filter_value, missing_included=True):
     """This is used to apply filters missing or existing search according to specific value.
     """
-    return {'value': filter, 'missing_included': missing_included}
+    return {'value': filter_value, 'missing_included': missing_included}
 
 
 # Matches PartialProgram.DEF_FIELD_NULL_VALUE in the platform index payload.
@@ -231,7 +225,7 @@ def _additional_filters_for_program_exclude(exclude, now=None):
 
 
 def process_range_data(results):
-    """Mainly used for processing range datetime data, including `start` property and combined `status` property(`start` and `end`).
+    """Process range datetime data, including `start` and combined `status` (`start` and `end`).
     """
     # For LMS usage
     if "start" in course_discovery_filter_fields():
@@ -239,9 +233,8 @@ def process_range_data(results):
         start_terms = results.get('facets', {}).get('start', {}).get('terms', {})
         if start_terms:
             new_start_terms = defaultdict(int)
-            # Initial new_start_terms = {'current': 0, 'future': 0}
-            new_start_terms['current']
-            new_start_terms['future']
+            new_start_terms['current'] = 0
+            new_start_terms['future'] = 0
 
             for key, value in start_terms.items():
                 if not isinstance(key, (str, bytes, bytearray)):
@@ -283,7 +276,9 @@ def process_range_data(results):
     return results
 
 
-def course_discovery_search(search_terms=None, size=20, from_=0, field_dictionary=None, only_released_courses=True, **kwargs):
+def course_discovery_search(
+    search_terms=None, size=20, from_=0, field_dictionary=None, only_released_courses=True, **kwargs
+):  # pylint: disable=too-many-statements
     """
     Course Discovery activities against the search engine index of course details
     """
@@ -488,7 +483,9 @@ def mixed_content_discovery_search(
 
     Raw ES facet counts are returned; ``process_range_data`` is not applied.
     """
-    from .elastic import TYPE, ElasticSearchEngine, search_mixed_discovery, build_elasticsearch_query_dict
+    from .elastic import (  # pylint: disable=import-outside-toplevel
+        TYPE, ElasticSearchEngine, search_mixed_discovery, build_elasticsearch_query_dict,
+    )
 
     course_idx = getattr(settings, "COURSEWARE_INDEX_NAME", "courseware_index")
     program_idx = getattr(settings, 'PROGRAM_INDEX_NAME', 'program_index')
@@ -601,7 +598,9 @@ def mixed_content_discovery_search(
     return process_range_data(results)
 
 
-def programs_discovery_search(search_terms=None, size=20, from_=0, field_dictionary=None, only_released_courses=True, **kwargs):
+def programs_discovery_search(
+    search_terms=None, size=20, from_=0, field_dictionary=None, only_released_courses=True, **kwargs
+):
     """Fetch programs data from ElasticSearch."""
     sort_args = kwargs.get('sort_type') or 'default'
     sort_args = sort_args.lower()

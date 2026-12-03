@@ -34,6 +34,8 @@ class DiscoveryUrlResolutionTests(SimpleTestCase):
 class DiscoveryViewHelpersTests(SimpleTestCase):
     """Tests for mixed/program discovery helpers in search.views."""
 
+    # pylint: disable=protected-access
+
     def test_total_pages(self):
         self.assertEqual(views._total_pages(0, 20), 0)
         self.assertEqual(views._total_pages(20, 20), 1)
@@ -299,6 +301,7 @@ class MixedDiscoveryAndArchivedFilterTests(SimpleTestCase):
 
     @override_settings(ELASTIC_SEARCH_INDEX_PREFIX='test_es')
     def test_search_mixed_discovery_ignores_unavailable_and_wraps_parse_error(self):
+        # pylint: disable=protected-access
         engine = Mock(spec=ElasticSearchEngine)
         engine._es = Mock()
         engine._es.search.return_value = {
@@ -347,7 +350,10 @@ class MixedDiscoveryAndArchivedFilterTests(SimpleTestCase):
 class GaTotalDocCountTests(SimpleTestCase):
     """Tests for LT ga_total doc_count scoping in ElasticSearchEngine.search."""
 
+    # pylint: disable=protected-access
+
     def _make_engine(self, search_response):
+        """Construct an ElasticSearchEngine with a mocked Elasticsearch client."""
         engine = ElasticSearchEngine.__new__(ElasticSearchEngine)
         engine._index_name = 'courseware_index'
         engine._es = Mock()

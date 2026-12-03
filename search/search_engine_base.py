@@ -20,6 +20,15 @@ from .utils import _load_class
 DEFAULT_ELASTIC_SEARCH_SWITCH = 'edx_search.default_elastic_search'
 
 
+class QueryParseError(Exception):
+    """QueryParseError will be thrown if the query is malformed.
+
+    If a query has mismatched quotes (e.g. '"some phrase', return a
+    more specific exception so the view can provide a more helpful
+    error message to the user.
+    """
+
+
 class SearchEngine:
     """
     Base abstract SearchEngine object.

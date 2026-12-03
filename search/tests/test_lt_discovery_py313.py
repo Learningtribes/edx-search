@@ -198,14 +198,11 @@ class MixedDiscoveryAndArchivedFilterTests(SimpleTestCase):
 
     def test_mixed_content_discovery_search_filters_course_info_and_archived_programs(self):
         engine = Mock(spec=ElasticSearchEngine)
+        archived_filters = ({'exclude': 'archived'}, {}, {})
         with patch('search.api.SearchEngine.get_search_engine', return_value=engine), \
                 patch.object(SearchFilterGenerator, 'generate_field_filters', return_value=({}, {}, {})), \
                 patch.object(SearchFilterGenerator, 'generate_targeting_gate', return_value=None), \
-                patch.object(
-                    ProgramSearchFilterGenerator,
-                    'generate_field_filters',
-                    return_value=({'exclude': 'archived'}, {}, {}),
-                ), \
+                patch.object(ProgramSearchFilterGenerator, 'generate_field_filters', return_value=archived_filters), \
                 patch.object(ProgramSearchFilterGenerator, 'generate_targeting_gate', return_value=None), \
                 patch('search.elastic.search_mixed_discovery', return_value={'results': [], 'total': 0}) as mock_mixed:
             mixed_content_discovery_search()
@@ -219,12 +216,9 @@ class MixedDiscoveryAndArchivedFilterTests(SimpleTestCase):
     def test_programs_discovery_search_passes_additional_filters_for_archived(self):
         engine = Mock()
         engine.search.return_value = {'results': [], 'total': 0}
+        archived_filters = ({'exclude': 'archived'}, {}, {})
         with patch('search.api.SearchEngine.get_search_engine', return_value=engine), \
-                patch.object(
-                    ProgramSearchFilterGenerator,
-                    'generate_field_filters',
-                    return_value=({'exclude': 'archived'}, {}, {}),
-                ), \
+                patch.object(ProgramSearchFilterGenerator, 'generate_field_filters', return_value=archived_filters), \
                 patch.object(ProgramSearchFilterGenerator, 'generate_targeting_gate', return_value=None):
             programs_discovery_search(only_released_courses=False)
 

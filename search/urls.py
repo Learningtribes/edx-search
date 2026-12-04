@@ -12,5 +12,7 @@ urlpatterns = [
     path('', views.do_search, name='do_search'),
     re_path(r'^{}$'.format(COURSE_ID_PATTERN), views.do_search, name='do_search'),
     path('course_discovery/', views.course_discovery, name='course_discovery'),
+    path('program_discovery/', views.program_discovery, name='program_discovery'),
+    path('mixed_content_discovery/', views.mixed_content_discovery, name='mixed_content_discovery'),
     path('unstable/v0/course_list_search/', views.course_list_search, name='course_list_search'),
 ]

@@ -1,20 +1,80 @@
 """ handle requests for courseware search http requests """
 # This contains just the url entry points to use if desired, which currently has only one
 
+from datetime import datetime
+import importlib
 import logging
+import re
 
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+from django.core.serializers.json import DjangoJSONEncoder
+from django.db.models import Avg, Count
 from django.http import JsonResponse
 from django.utils.translation import gettext as _
 from django.views.decorators.http import require_POST
-
+import dateutil.parser
 from eventtracking import tracker as track
-from .api import perform_search, course_discovery_search, course_discovery_filter_fields
+from pytz import UTC
+
+from .api import (
+    QueryParseError,
+    course_discovery_filter_fields,
+    course_discovery_search,
+    mixed_content_discovery_search,
+    perform_search,
+    program_discovery_filter_fields,
+    programs_discovery_search,
+)
 from .initializer import SearchInitializer
 from .utils import normalize_bool
 
 # log appears to be standard name used for logger
 log = logging.getLogger(__name__)
+
+
+def _optional_platform_import(module_path, attribute):
+    """Resolve an edx-platform helper that is absent when edx-search runs standalone."""
+    try:
+        return getattr(importlib.import_module(module_path), attribute)
+    except (ImportError, AttributeError, RuntimeError) as err:
+        log.warning('edx-platform helper %s.%s is unavailable: %s', module_path, attribute, err)
+        return None
+
+
+catalog_search_log = _optional_platform_import('lms.djangoapps.metrics.metrics', 'catalog_search_log')
+ProgramRating = _optional_platform_import('lms.djangoapps.program_enrollments.models', 'ProgramRating')
+CourseRating = _optional_platform_import(
+    'openedx.core.djangoapps.content.course_overviews.models', 'CourseRating'
+)
+is_vulnerable_text = _optional_platform_import('util.string_utils', 'is_vulnerable_text')
+
+
+def _validate_search_term(search_term):
+    """Reject unsafe search text; fail closed when the platform validator is unavailable."""
+    if not search_term:
+        return
+    if is_vulnerable_text is None:
+        if getattr(settings, 'EDX_SEARCH_ALLOW_UNVALIDATED_TEXT', False):
+            return
+        raise ImproperlyConfigured(
+            'util.string_utils.is_vulnerable_text is unavailable; refusing to search unvalidated text. '
+            'Set EDX_SEARCH_ALLOW_UNVALIDATED_TEXT=True only for standalone use.'
+        )
+    if is_vulnerable_text(search_term):
+        raise SyntaxError(
+            r'{field} {field_name}: {message}'.format(
+                field=_('Field'), field_name=_('Search'),
+                message=_('This value is invalid.')
+            )
+        )
+
+
+def _total_pages(count, page_size):
+    """Pages needed to show ``count`` items when each page holds up to ``page_size`` items."""
+    if not page_size:
+        return 0
+    return (count + page_size - 1) // page_size
 
 
 def _process_pagination_values(request):
@@ -105,6 +165,9 @@ def do_search(request, course_id=None):
             course_id=course_id
         )
 
+        results["page_index"] = page
+        results["total_pages"] = _total_pages(results["total"], size)
+
         status_code = 200
 
         # Analytics - log search results before sending to browser
@@ -124,6 +187,11 @@ def do_search(request, course_id=None):
         }
         log.debug(str(invalid_err))
 
+    except QueryParseError:
+        results = {
+            "error": _('Your query seems malformed. Check for unmatched quotes.')
+        }
+
     except Exception as err:  # pylint: disable=broad-exception-caught
         results = {
             "error": _('An error occurred when searching for "{search_string}"').format(search_string=search_term)
@@ -140,8 +208,118 @@ def do_search(request, course_id=None):
 
 @require_POST
 def course_discovery(request):
-    """ Legacy single-value search endpoint """
-    return _course_discovery(request, is_multivalue=False)
+    """
+    Search for courses
+
+    Args:
+        request (required) - django request object
+
+    Returns:
+        http json response with the following fields
+            "took" - how many seconds the operation took
+            "total" - how many results were found
+            "max_score" - maximum score from these results
+            "results" - json array of result documents
+            "page_index" - current zero-indexed page
+            "total_pages" - total number of pages
+
+            or
+
+            "error" - displayable information about an error that occurred on the server
+            "illegal_search_string" - validation failure message for unsafe query text
+
+    POST Params:
+        "search_string" (optional) - text with which to search for courses
+        "page_size" (optional) - how many results to return per page (defaults to 20, with maximum cutoff at 100)
+        "page_index" (optional) - for which page (zero-indexed) to include results (defaults to 0)
+        "sort_type" (optional) - sort mode forwarded to course_discovery_search
+    """
+    results = {
+        "error": _("Nothing to search")
+    }
+    status_code = 500
+
+    search_term = request.POST.get("search_string", None)
+
+    try:
+        size, from_, page = _process_pagination_values(request)
+        field_dictionary = _course_process_field_values(request)
+
+        # Analytics - log search request
+        track.emit(
+            'edx.course_discovery.search.initiated',
+            {
+                "search_term": search_term,
+                "page_size": size,
+                "page_number": page,
+            }
+        )
+
+        _validate_search_term(search_term)
+
+        search_terms = set(search_term.split(' ')) if search_term else None
+
+        results = course_discovery_search(
+            search_terms=search_terms,
+            size=size,
+            from_=from_,
+            field_dictionary=field_dictionary,
+            user=request.user,
+            allow_enrollment_end_filter=True,
+            sort_type=request.POST.get('sort_type'),
+        )
+
+        for course in results['results']:
+            start = _parse_start_date(course.get('data', {}).get('start'))
+            course['data']['non_started'] = not has_started(start)
+
+        results["page_index"] = page
+        results["total_pages"] = _total_pages(results["total"], size)
+
+        # Analytics - log search results before sending to browser
+        track.emit(
+            'edx.course_discovery.search.results_displayed',
+            {
+                "search_term": search_term,
+                "page_size": size,
+                "page_number": page,
+                "results_count": results["total"],
+            }
+        )
+
+        status_code = 200
+
+    except SyntaxError as syntax_err:
+        results = {
+            "illegal_search_string": str(syntax_err)
+        }
+
+    except ValueError as invalid_err:
+        results = {
+            "error": str(invalid_err)
+        }
+        log.debug(str(invalid_err))
+
+    except QueryParseError:
+        results = {
+            "error": _('Your query seems malformed. Check for unmatched quotes.')
+        }
+
+    except Exception as err:  # pylint: disable=broad-exception-caught
+        results = {
+            "error": _('An error occurred when searching for "{search_string}"').format(search_string=search_term)
+        }
+        log.exception(
+            'Search view exception when searching for %s for user %s: %r',
+            search_term,
+            request.user.id,
+            err
+        )
+
+    if catalog_search_log is not None:
+        catalog_search_log(request, "courses", results)
+
+    return JsonResponse(results, encoder=DjangoJSONEncoder, status=status_code)
 
 
 @require_POST
@@ -199,10 +377,11 @@ def _course_discovery(request, is_multivalue=False):
         )
 
         results = course_discovery_search(
-            search_term=search_term,
+            search_terms=[search_term] if search_term else None,
             size=size,
             from_=from_,
             field_dictionary=field_dictionary,
+            user=request.user,
             enable_course_sorting_by_start_date=enable_course_sorting_by_start_date,
             is_multivalue=is_multivalue,
         )
@@ -241,18 +420,19 @@ def _course_discovery(request, is_multivalue=False):
 
 # LT catalog HTTP contracts, source pinned in LT-PROVENANCE.md.
 
-import json
-import re
-from datetime import datetime
-from pytz import UTC
-from django.db.models import Avg, Count
-from django.core.serializers.json import DjangoJSONEncoder
-from django.http import HttpResponse
-from .api import (QueryParseError, programs_discovery_search, program_discovery_filter_fields, mixed_content_discovery_search)
-from lms.djangoapps.metrics.metrics import catalog_search_log
-from lms.djangoapps.program_enrollments.models import ProgramRating
-from openedx.core.djangoapps.content.course_overviews.models import CourseRating
-from util.string_utils import is_vulnerable_text
+
+def _parse_start_date(raw):
+    """Parse a course or program ``start`` timestamp into a UTC-aware datetime or None."""
+    if not raw or raw == 'is_null':
+        return None
+    if isinstance(raw, datetime):
+        dt = raw
+    else:
+        dt = dateutil.parser.parse(str(raw))
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
 
 def _process_lt_field_values(request, allowed_fields):
     """ Create separate dictionary of supported filter values provided """
@@ -270,7 +450,7 @@ def _process_lt_field_values(request, allowed_fields):
             if field_key == 'vendor' and '|' in filter_values:
                 field_values[field_key] = filter_values.split('|')
                 continue
-            elif field_key == 'course_category' and ',' in filter_values:
+            if field_key == 'course_category' and ',' in filter_values:
                 field_values[field_key] = filter_values.split(',')
                 continue
 
@@ -280,12 +460,13 @@ def _process_lt_field_values(request, allowed_fields):
 
 
 def _course_process_field_values(request):
+    """Build course discovery filter field values from POST parameters."""
     return _process_lt_field_values(request, course_discovery_filter_fields())
 
 
 def _programs_process_field_values(request):
+    """Build program discovery filter field values from POST parameters."""
     return _process_lt_field_values(request, program_discovery_filter_fields())
-
 
 
 @require_POST
@@ -339,13 +520,7 @@ def program_discovery(request):
         size, from_, page = _process_pagination_values(request)
         field_dictionary = _programs_process_field_values(request)
 
-        if search_term and is_vulnerable_text(search_term):
-            raise SyntaxError(
-                r'{field} {field_name}: {message}'.format(
-                    field=_('Field'), field_name=_('Search'),
-                    message=_('This value is invalid.')
-                )
-            )
+        _validate_search_term(search_term)
 
         # Analytics - log search request
         track.emit(
@@ -367,13 +542,13 @@ def program_discovery(request):
             sort_type=request.POST.get('sort_type')
         )
         for p in results['results']:
-            start = datetime.strptime(p['data']['start'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC)
+            start = _parse_start_date(p.get('data', {}).get('start'))
             p['data']['non_started'] = not has_started(start)
 
         log.info('%s programs found.', results['total'])
 
-        results["page_index"] = page # starts from 0
-        results["total_pages"] = (results["total"] + size - 1) // size # represents how many pages for this result
+        results["page_index"] = page  # starts from 0
+        results["total_pages"] = _total_pages(results["total"], size)  # total pages for result
 
         # Analytics - log search results before sending to browser
         track.emit(
@@ -405,30 +580,27 @@ def program_discovery(request):
         }
 
     # Allow for broad exceptions here - this is an entry point from external reference
-    except Exception as err:
+    except Exception as err:  # pylint: disable=broad-exception-caught
         results = {
             'error': _('An error occurred when searching for "{search_string}"').format(search_string=search_term),
             'error_description': str(err)
         }
         log.exception(
-            'Search view exception when searching for %s for user %s: %r : %s',
+            'Search view exception when searching for %s for user %s: %r',
             search_term,
             request.user.id,
             err
         )
 
-    catalog_search_log(request, "programs", results)
+    if catalog_search_log is not None:
+        catalog_search_log(request, "programs", results)
 
-    return HttpResponse(
-        json.dumps(results, cls=DjangoJSONEncoder),
-        content_type='application/json',
-        status=status_code
-    )
+    return JsonResponse(results, encoder=DjangoJSONEncoder, status=status_code)
 
 
 def _add_addtional_course_data(hit, rating_by_course):
-    start = hit['data']['start'].replace('+00:00', 'Z')
-    start = datetime.strptime(start, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC)
+    """Attach start-status and course rating stats onto a mixed discovery course hit."""
+    start = _parse_start_date(hit.get('data', {}).get('start'))
     hit['data']['non_started'] = not has_started(start)
     stats = rating_by_course.get(
         str(hit['data']['id']), {'rating_count': 0, 'avg_rating': 0}
@@ -438,7 +610,8 @@ def _add_addtional_course_data(hit, rating_by_course):
 
 
 def _add_addtional_program_data(hit, rating_by_program):
-    start = datetime.strptime(hit['data']['start'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC)
+    """Attach start-status and program rating stats onto a mixed discovery program hit."""
+    start = _parse_start_date(hit.get('data', {}).get('start'))
     hit['data']['non_started'] = not has_started(start)
     program_uuid = hit['data']['uuid']
     stats = rating_by_program.get(
@@ -489,6 +662,9 @@ def _content_type_for_mixed_hit(hit):
     index_name = hit.get('_index') or ''
     if not isinstance(index_name, str):
         index_name = str(index_name)
+    prefix = getattr(settings, 'ELASTIC_SEARCH_INDEX_PREFIX', '') or ''
+    if prefix and index_name.startswith(prefix):
+        index_name = index_name[len(prefix):]
     course_idx, program_idx = _mixed_discovery_index_names()
     if index_name.startswith(course_idx):
         return 'course'
@@ -498,7 +674,7 @@ def _content_type_for_mixed_hit(hit):
 
 
 @require_POST
-def mixed_content_discovery(request):
+def mixed_content_discovery(request):  # pylint: disable=too-many-statements
     """
     Single Elasticsearch request across catalog indices (course and program) with
     unified sort. Filtering mirrors ``course_discovery`` / ``program_discovery``; see
@@ -523,13 +699,7 @@ def mixed_content_discovery(request):
             'edx.course_discovery.search.initiated',
             {'search_term': search_term, 'page_size': size, 'page_number': page}
         )
-        if search_term and is_vulnerable_text(search_term):
-            raise SyntaxError(
-                r'{field} {field_name}: {message}'.format(
-                    field=_('Field'), field_name=_('Search'),
-                    message=_('This value is invalid.')
-                )
-            )
+        _validate_search_term(search_term)
 
         search_terms_words = re.split(r'[, ]+', search_term) if search_term else None
 
@@ -543,10 +713,10 @@ def mixed_content_discovery(request):
         # both kinds, drop the kind that cannot apply the active filters. Never remove the
         # last remaining kind (empty scope would be re-expanded to course+program).
         if (isinstance(index_scope, list) and len(index_scope) > 1 and 'program' in index_scope
-                and (course_filters - program_filters) and not (program_filters - course_filters)):
+                and (course_filters - program_filters) and not bool(program_filters - course_filters)):
             index_scope.remove('program')
         if (isinstance(index_scope, list) and len(index_scope) > 1 and 'course' in index_scope
-                and (program_filters - course_filters) and not (course_filters - program_filters)):
+                and (program_filters - course_filters) and not bool(course_filters - program_filters)):
             index_scope.remove('course')
 
         raw_results = mixed_content_discovery_search(
@@ -574,7 +744,7 @@ def mixed_content_discovery(request):
             merged_results.append(hit)
 
         rating_by_course = {}
-        if course_ids:
+        if course_ids and CourseRating is not None:
             rating_rows = CourseRating.objects.filter(
                 course_id__in=course_ids
             ).values('course_id').annotate(rating_count=Count('pk'), avg_rating=Avg('rating'))
@@ -585,7 +755,7 @@ def mixed_content_discovery(request):
                 } for row in rating_rows
             }
         rating_by_program = {}
-        if program_uuids:
+        if program_uuids and ProgramRating is not None:
             rating_rows = ProgramRating.objects.filter(
                 program_uuid__in=program_uuids
             ).values('program_uuid').annotate(rating_count=Count('pk'), avg_rating=Avg('rating'))
@@ -626,7 +796,7 @@ def mixed_content_discovery(request):
             'edx.course_discovery.search.results_displayed',
             {'search_term': search_term, 'page_size': size, 'page_number': page, 'results_count': total}
         )
-        log.info('mixed_content_discovery: %s total hits (page %s, page_size %s).',total, page, size)
+        log.info('mixed_content_discovery: %s total hits (page %s, page_size %s).', total, page, size)
         status_code = 200
 
     except SyntaxError as syntax_err:
@@ -646,11 +816,10 @@ def mixed_content_discovery(request):
 
     if isinstance(results, dict):
         results.setdefault('total', 0)
-    catalog_search_log(request, 'mixed_content', results)
+    if catalog_search_log is not None:
+        catalog_search_log(request, 'mixed_content', results)
 
-    return HttpResponse(
-        json.dumps(results, cls=DjangoJSONEncoder), content_type='application/json', status=status_code
-    )
+    return JsonResponse(results, encoder=DjangoJSONEncoder, status=status_code)
 
 
 def has_started(start_date):

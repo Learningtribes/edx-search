@@ -1,12 +1,10 @@
 """ overridable filter object to inject fields to auto-filter upon within searches """
-from datetime import datetime
-
 from django.conf import settings
 
-from .utils import _load_class, DateRange
+from .utils import _load_class
 
 
-class SearchFilterGenerator(object):
+class SearchFilterGenerator:
     """
 
     Class to provide a set of filters for the search.
@@ -17,8 +15,6 @@ class SearchFilterGenerator(object):
 
     """
 
-    # disabling pylint violations because overriders will want to use these
-    # pylint: disable=unused-argument, no-self-use
     def filter_dictionary(self, **kwargs):
         """ base implementation which filters via nothing """
         return {}

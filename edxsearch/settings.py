@@ -139,3 +139,6 @@ ELASTIC_SEARCH_CONFIG = [
         'port': int(os.environ.get('ELASTICSEARCH_PORT', '9200')),
     }
 ]
+
+# The standalone test project has no edx-platform, so there is no is_vulnerable_text to call.
+EDX_SEARCH_ALLOW_UNVALIDATED_TEXT = True

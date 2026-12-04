@@ -236,6 +236,47 @@ class DiscoveryViewsTests(TestCase):
         payload = json.loads(response.content)
         self.assertEqual(payload, {'error': 'Your query seems malformed. Check for unmatched quotes.'})
 
+    def test_discovery_views_fail_closed_when_text_validator_is_unavailable(self):
+        cases = (
+            (views.course_discovery, '/course_discovery/', 'course_discovery_search'),
+            (views.program_discovery, '/program_discovery/', 'programs_discovery_search'),
+            (views.mixed_content_discovery, '/mixed_content_discovery/', 'mixed_content_discovery_search'),
+        )
+        for view, path, search_name in cases:
+            with self.subTest(view=view.__name__):
+                request = self.factory.post(path, {'search_string': 'python'})
+                request.user = AnonymousUser()
+                with override_settings(EDX_SEARCH_ALLOW_UNVALIDATED_TEXT=False), \
+                        patch('search.views.is_vulnerable_text', None), \
+                        patch('search.views.' + search_name) as mock_search:
+                    response = view(request)
+
+                self.assertEqual(response.status_code, 500)
+                self.assertIn('error', json.loads(response.content))
+                mock_search.assert_not_called()
+
+    def test_discovery_views_skip_validation_only_in_explicit_standalone_mode(self):
+        request = self.factory.post('/course_discovery/', {'search_string': 'python'})
+        request.user = AnonymousUser()
+        with override_settings(EDX_SEARCH_ALLOW_UNVALIDATED_TEXT=True), \
+                patch('search.views.is_vulnerable_text', None), \
+                patch('search.views.catalog_search_log', None), \
+                patch('search.views.course_discovery_filter_fields', return_value=[]), \
+                patch('search.views.course_discovery_search',
+                      return_value={'took': 1, 'total': 0, 'max_score': 0, 'results': []}) as mock_search:
+            response = views.course_discovery(request)
+
+        self.assertEqual(response.status_code, 200)
+        mock_search.assert_called_once()
+
+    def test_optional_platform_import_logs_warning_when_helper_is_missing(self):
+        with self.assertLogs('search.views', level='WARNING') as logs:
+            missing = views._optional_platform_import(  # pylint: disable=protected-access
+                'util.string_utils_missing', 'is_vulnerable_text'
+            )
+        self.assertIsNone(missing)
+        self.assertIn('util.string_utils_missing.is_vulnerable_text', logs.output[0])
+
     def test_course_list_search_preserves_upstream_multivalue_behavior(self):
         request = self.factory.post('/unstable/v0/course_list_search/', {'search_string': 'python course'})
         request.user = AnonymousUser()

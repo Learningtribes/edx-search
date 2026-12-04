@@ -2,10 +2,12 @@
 # This contains just the url entry points to use if desired, which currently has only one
 
 from datetime import datetime
+import importlib
 import logging
 import re
 
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Avg, Count
 from django.http import JsonResponse
@@ -27,28 +29,45 @@ from .api import (
 from .initializer import SearchInitializer
 from .utils import normalize_bool
 
-try:
-    from lms.djangoapps.metrics.metrics import catalog_search_log
-except (ImportError, AttributeError, RuntimeError):
-    catalog_search_log = None
-
-try:
-    from lms.djangoapps.program_enrollments.models import ProgramRating
-except (ImportError, AttributeError, RuntimeError):
-    ProgramRating = None
-
-try:
-    from openedx.core.djangoapps.content.course_overviews.models import CourseRating
-except (ImportError, AttributeError, RuntimeError):
-    CourseRating = None
-
-try:
-    from util.string_utils import is_vulnerable_text
-except (ImportError, AttributeError, RuntimeError):
-    is_vulnerable_text = None
-
 # log appears to be standard name used for logger
 log = logging.getLogger(__name__)
+
+
+def _optional_platform_import(module_path, attribute):
+    """Resolve an edx-platform helper that is absent when edx-search runs standalone."""
+    try:
+        return getattr(importlib.import_module(module_path), attribute)
+    except (ImportError, AttributeError, RuntimeError) as err:
+        log.warning('edx-platform helper %s.%s is unavailable: %s', module_path, attribute, err)
+        return None
+
+
+catalog_search_log = _optional_platform_import('lms.djangoapps.metrics.metrics', 'catalog_search_log')
+ProgramRating = _optional_platform_import('lms.djangoapps.program_enrollments.models', 'ProgramRating')
+CourseRating = _optional_platform_import(
+    'openedx.core.djangoapps.content.course_overviews.models', 'CourseRating'
+)
+is_vulnerable_text = _optional_platform_import('util.string_utils', 'is_vulnerable_text')
+
+
+def _validate_search_term(search_term):
+    """Reject unsafe search text; fail closed when the platform validator is unavailable."""
+    if not search_term:
+        return
+    if is_vulnerable_text is None:
+        if getattr(settings, 'EDX_SEARCH_ALLOW_UNVALIDATED_TEXT', False):
+            return
+        raise ImproperlyConfigured(
+            'util.string_utils.is_vulnerable_text is unavailable; refusing to search unvalidated text. '
+            'Set EDX_SEARCH_ALLOW_UNVALIDATED_TEXT=True only for standalone use.'
+        )
+    if is_vulnerable_text(search_term):
+        raise SyntaxError(
+            r'{field} {field_name}: {message}'.format(
+                field=_('Field'), field_name=_('Search'),
+                message=_('This value is invalid.')
+            )
+        )
 
 
 def _total_pages(count, page_size):
@@ -236,13 +255,7 @@ def course_discovery(request):
             }
         )
 
-        if search_term and is_vulnerable_text is not None and is_vulnerable_text(search_term):
-            raise SyntaxError(
-                r'{field} {field_name}: {message}'.format(
-                    field=_('Field'), field_name=_('Search'),
-                    message=_('This value is invalid.')
-                )
-            )
+        _validate_search_term(search_term)
 
         search_terms = set(search_term.split(' ')) if search_term else None
 
@@ -507,13 +520,7 @@ def program_discovery(request):
         size, from_, page = _process_pagination_values(request)
         field_dictionary = _programs_process_field_values(request)
 
-        if search_term and is_vulnerable_text is not None and is_vulnerable_text(search_term):
-            raise SyntaxError(
-                r'{field} {field_name}: {message}'.format(
-                    field=_('Field'), field_name=_('Search'),
-                    message=_('This value is invalid.')
-                )
-            )
+        _validate_search_term(search_term)
 
         # Analytics - log search request
         track.emit(
@@ -692,13 +699,7 @@ def mixed_content_discovery(request):  # pylint: disable=too-many-statements
             'edx.course_discovery.search.initiated',
             {'search_term': search_term, 'page_size': size, 'page_number': page}
         )
-        if search_term and is_vulnerable_text is not None and is_vulnerable_text(search_term):
-            raise SyntaxError(
-                r'{field} {field_name}: {message}'.format(
-                    field=_('Field'), field_name=_('Search'),
-                    message=_('This value is invalid.')
-                )
-            )
+        _validate_search_term(search_term)
 
         search_terms_words = re.split(r'[, ]+', search_term) if search_term else None
 

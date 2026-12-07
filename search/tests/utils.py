@@ -53,13 +53,13 @@ class ForceRefreshElasticSearchEngine(ElasticSearchEngine):
     so that tests can relaibly search right afterward
     """
 
-    def index(self, sources, **kwargs):
+    def index(self, doc_type, sources=None, **kwargs):
         kwargs["refresh"] = True
-        super().index(sources, **kwargs)
+        return super().index(doc_type, sources, **kwargs)
 
-    def remove(self, doc_ids, **kwargs):
+    def remove(self, doc_type, doc_ids=None, **kwargs):
         kwargs["refresh"] = True
-        super().remove(doc_ids, **kwargs)
+        return super().remove(doc_type, doc_ids, **kwargs)
 
 
 class ErroringSearchEngine(MockSearchEngine):
